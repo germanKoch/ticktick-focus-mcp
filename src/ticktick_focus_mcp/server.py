@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
 from typing import Annotated
@@ -13,14 +14,15 @@ from .client import TickTickAuthError, TickTickFocusClient
 
 logger = logging.getLogger(__name__)
 
-mcp = FastMCP(
-    "ticktick-focus",
-    instructions=(
-        "TickTick Focus session tracker. Provides read access to Pomodoro and "
-        "Stopwatch focus sessions, statistics, preferences, and current active "
-        "session. Can also update and delete focus records."
-    ),
+INSTRUCTIONS = (
+    "TickTick Focus session tracker. Provides read access to Pomodoro and "
+    "Stopwatch focus sessions, statistics, preferences, and current active "
+    "session. Can also update and delete focus records."
 )
+
+# Module-level instance used in stdio mode.  Tools are registered on it via
+# decorators and later *also* registered on the HTTP instance when needed.
+mcp = FastMCP("ticktick-focus", instructions=INSTRUCTIONS)
 
 _client: TickTickFocusClient | None = None
 
@@ -28,12 +30,19 @@ _client: TickTickFocusClient | None = None
 def _get_client() -> TickTickFocusClient:
     global _client
     if _client is None:
-        username = os.environ.get("TICKTICK_USERNAME", "")
-        password = os.environ.get("TICKTICK_PASSWORD", "")
-        timezone = os.environ.get("TICKTICK_TIMEZONE", "Europe/Moscow")
+        from . import auth
+
+        creds = auth.get_credentials()
+        if creds:
+            username, password, timezone = creds
+        else:
+            username = os.environ.get("TICKTICK_USERNAME", "")
+            password = os.environ.get("TICKTICK_PASSWORD", "")
+            timezone = os.environ.get("TICKTICK_TIMEZONE", "Europe/Moscow")
         if not username or not password:
             raise TickTickAuthError(
-                "TICKTICK_USERNAME and TICKTICK_PASSWORD environment variables are required"
+                "Not authenticated. Use OAuth login or set "
+                "TICKTICK_USERNAME / TICKTICK_PASSWORD env vars."
             )
         _client = TickTickFocusClient(username, password, timezone)
     return _client
@@ -206,6 +215,118 @@ async def delete_focus_record(
     return f"Deleted record {record_id}"
 
 
+# ── HTTP server with OAuth ───────────────────────────────────────────
+
+
+def _create_http_server(host: str, port: int, base_url: str | None = None) -> FastMCP:
+    from starlette.requests import Request
+    from starlette.responses import HTMLResponse, RedirectResponse, Response
+
+    from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
+
+    from .auth import TickTickOAuthProvider, render_login_page
+
+    if base_url:
+        server_url = base_url.rstrip("/")
+    else:
+        url_host = "localhost" if host == "0.0.0.0" else host
+        server_url = f"http://{url_host}:{port}"
+    provider = TickTickOAuthProvider(server_url)
+
+    server = FastMCP(
+        "ticktick-focus",
+        instructions=INSTRUCTIONS,
+        auth_server_provider=provider,
+        auth=AuthSettings(
+            issuer_url=server_url,
+            resource_server_url=f"{server_url}/mcp",
+            client_registration_options=ClientRegistrationOptions(enabled=True),
+        ),
+        host=host,
+        port=port,
+    )
+
+    @server.custom_route("/login", methods=["GET", "POST"])
+    async def login(request: Request) -> Response:
+        if request.method == "GET":
+            session_id = request.query_params.get("session", "")
+            if not provider.get_pending(session_id):
+                return HTMLResponse(
+                    render_login_page("", error="Invalid or expired session."),
+                    status_code=400,
+                )
+            return HTMLResponse(render_login_page(session_id))
+
+        # POST — validate TickTick credentials
+        form = await request.form()
+        session_id = str(form.get("session", ""))
+        username = str(form.get("username", ""))
+        password = str(form.get("password", ""))
+
+        if not provider.get_pending(session_id):
+            return HTMLResponse(
+                render_login_page("", error="Session expired, please try again."),
+                status_code=400,
+            )
+
+        timezone = os.environ.get("TICKTICK_TIMEZONE", "Europe/Moscow")
+        test_client = TickTickFocusClient(username, password, timezone)
+        try:
+            await test_client.login()
+        except TickTickAuthError:
+            return HTMLResponse(
+                render_login_page(session_id, error="Invalid email or password.")
+            )
+        finally:
+            await test_client.close()
+
+        redirect_url = provider.complete_authorization(
+            session_id, username, password, timezone
+        )
+        return RedirectResponse(url=redirect_url, status_code=302)
+
+    # Register the same tools on the HTTP server instance
+    for tool_fn in [
+        get_focus_statistics,
+        get_focus_preferences,
+        get_focus_timeline,
+        get_current_focus,
+        update_focus_record,
+        delete_focus_record,
+    ]:
+        server.tool()(tool_fn)
+
+    return server
+
+
+# ── Entry point ──────────────────────────────────────────────────────
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO)
-    mcp.run(transport="stdio")
+
+    parser = argparse.ArgumentParser(description="TickTick Focus MCP server")
+    parser.add_argument(
+        "--transport",
+        choices=["stdio", "http"],
+        default="stdio",
+        help="Transport mode (default: stdio)",
+    )
+    parser.add_argument(
+        "--host", default="localhost", help="HTTP host (default: localhost)"
+    )
+    parser.add_argument(
+        "--port", type=int, default=8000, help="HTTP port (default: 8000)"
+    )
+    parser.add_argument(
+        "--base-url",
+        default=None,
+        help="External base URL when behind a reverse proxy (e.g. https://ticktick-mcp.example.com)",
+    )
+    args = parser.parse_args()
+
+    if args.transport == "http":
+        server = _create_http_server(args.host, args.port, args.base_url)
+        server.run(transport="streamable-http")
+    else:
+        mcp.run(transport="stdio")
