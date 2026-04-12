@@ -230,6 +230,7 @@ def _create_http_server(host: str, port: int, base_url: str | None = None) -> Fa
     from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
     from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
+    from mcp.server.transport_security import TransportSecuritySettings
 
     from . import auth
     from .auth import TickTickOAuthProvider, render_google_callback_page, render_login_page
@@ -241,10 +242,26 @@ def _create_http_server(host: str, port: int, base_url: str | None = None) -> Fa
         server_url = f"http://{url_host}:{port}"
     provider = TickTickOAuthProvider(server_url)
 
+    # Extract hostname for DNS rebinding protection whitelist
+    from urllib.parse import urlparse
+
+    parsed = urlparse(server_url)
+    allowed_host = parsed.hostname or "localhost"
+
     server = FastMCP(
         "ticktick-focus",
         instructions=INSTRUCTIONS,
         auth_server_provider=provider,
+        transport_security=TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=[
+                allowed_host,
+                f"{allowed_host}:{port}",
+                f"127.0.0.1:{port}",
+                "localhost",
+                f"localhost:{port}",
+            ],
+        ),
         auth=AuthSettings(
             issuer_url=server_url,
             resource_server_url=f"{server_url}/mcp",
