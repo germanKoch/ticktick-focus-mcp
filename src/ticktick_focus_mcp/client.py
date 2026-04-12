@@ -45,6 +45,21 @@ class TickTickFocusClient:
         self._csrf_token: str = ""
         self._last_point: int = 0
         self._http = httpx.AsyncClient(timeout=30.0)
+        self._authenticated: bool = False
+
+    @classmethod
+    def from_cookies(cls, cookies: dict[str, str], timezone: str = "Europe/Moscow") -> "TickTickFocusClient":
+        """Create a client with pre-set cookies (no username/password needed)."""
+        instance = cls.__new__(cls)
+        instance._username = ""
+        instance._password = ""
+        instance._timezone = timezone
+        instance._cookies = dict(cookies)
+        instance._csrf_token = cookies.get("_csrf_token", "")
+        instance._last_point = 0
+        instance._http = httpx.AsyncClient(timeout=30.0, cookies=cookies)
+        instance._authenticated = True
+        return instance
 
     async def close(self) -> None:
         await self._http.aclose()
@@ -78,6 +93,31 @@ class TickTickFocusClient:
             body = resp.text
             raise TickTickAuthError(f"Login failed ({resp.status_code}): {body}")
 
+        self._extract_cookies(resp)
+        self._authenticated = True
+        logger.info("Login successful")
+
+    async def login_with_google_token(self, google_access_token: str) -> None:
+        """Authenticate via Google access token and store session cookies."""
+        logger.info("Logging in to TickTick via Google OAuth")
+        resp = await self._http.get(
+            f"{API_BASE}/api/v2/user/sign/google/validate",
+            params={"access_token": google_access_token, "platform": "web"},
+            headers={
+                "X-Device": X_DEVICE,
+            },
+        )
+
+        if resp.status_code != 200:
+            body = resp.text
+            raise TickTickAuthError(f"Google login failed ({resp.status_code}): {body}")
+
+        self._extract_cookies(resp)
+        self._authenticated = True
+        logger.info("Google login successful")
+
+    def _extract_cookies(self, resp: httpx.Response) -> None:
+        """Extract cookies from a login response."""
         # Extract cookies from response
         for cookie in resp.cookies.jar:
             self._cookies[cookie.name] = cookie.value
@@ -94,10 +134,14 @@ class TickTickFocusClient:
             # The httpx client stores cookies automatically for subsequent requests
             logger.debug("Cookie 't' not found in parsed cookies, relying on httpx cookie jar")
 
-        logger.info("Login successful")
+    def get_cookies(self) -> dict[str, str]:
+        """Return a copy of the current session cookies."""
+        return dict(self._cookies)
 
     async def _ensure_auth(self) -> None:
         """Login if not yet authenticated."""
+        if self._authenticated:
+            return
         if not self._http.cookies:
             await self.login()
 

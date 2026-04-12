@@ -32,19 +32,26 @@ def _get_client() -> TickTickFocusClient:
     if _client is None:
         from . import auth
 
-        creds = auth.get_credentials()
-        if creds:
-            username, password, timezone = creds
+        # Prefer cookies (from Google OAuth flow)
+        cookie_data = auth.get_cookies()
+        if cookie_data:
+            cookies, timezone = cookie_data
+            _client = TickTickFocusClient.from_cookies(cookies, timezone)
         else:
-            username = os.environ.get("TICKTICK_USERNAME", "")
-            password = os.environ.get("TICKTICK_PASSWORD", "")
-            timezone = os.environ.get("TICKTICK_TIMEZONE", "Europe/Moscow")
-        if not username or not password:
-            raise TickTickAuthError(
-                "Not authenticated. Use OAuth login or set "
-                "TICKTICK_USERNAME / TICKTICK_PASSWORD env vars."
-            )
-        _client = TickTickFocusClient(username, password, timezone)
+            # Fall back to credentials (from email/password flow or env vars)
+            creds = auth.get_credentials()
+            if creds:
+                username, password, timezone = creds
+            else:
+                username = os.environ.get("TICKTICK_USERNAME", "")
+                password = os.environ.get("TICKTICK_PASSWORD", "")
+                timezone = os.environ.get("TICKTICK_TIMEZONE", "Europe/Moscow")
+            if not username or not password:
+                raise TickTickAuthError(
+                    "Not authenticated. Use OAuth login or set "
+                    "TICKTICK_USERNAME / TICKTICK_PASSWORD env vars."
+                )
+            _client = TickTickFocusClient(username, password, timezone)
     return _client
 
 
@@ -220,11 +227,12 @@ async def delete_focus_record(
 
 def _create_http_server(host: str, port: int, base_url: str | None = None) -> FastMCP:
     from starlette.requests import Request
-    from starlette.responses import HTMLResponse, RedirectResponse, Response
+    from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
     from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 
-    from .auth import TickTickOAuthProvider, render_login_page
+    from . import auth
+    from .auth import TickTickOAuthProvider, render_google_callback_page, render_login_page
 
     if base_url:
         server_url = base_url.rstrip("/")
@@ -252,10 +260,10 @@ def _create_http_server(host: str, port: int, base_url: str | None = None) -> Fa
             session_id = request.query_params.get("session", "")
             if not provider.get_pending(session_id):
                 return HTMLResponse(
-                    render_login_page("", error="Invalid or expired session."),
+                    render_login_page("", error="Invalid or expired session.", server_url=server_url),
                     status_code=400,
                 )
-            return HTMLResponse(render_login_page(session_id))
+            return HTMLResponse(render_login_page(session_id, server_url=server_url))
 
         # POST — validate TickTick credentials
         form = await request.form()
@@ -265,7 +273,7 @@ def _create_http_server(host: str, port: int, base_url: str | None = None) -> Fa
 
         if not provider.get_pending(session_id):
             return HTMLResponse(
-                render_login_page("", error="Session expired, please try again."),
+                render_login_page("", error="Session expired, please try again.", server_url=server_url),
                 status_code=400,
             )
 
@@ -273,9 +281,18 @@ def _create_http_server(host: str, port: int, base_url: str | None = None) -> Fa
         test_client = TickTickFocusClient(username, password, timezone)
         try:
             await test_client.login()
-        except TickTickAuthError:
+        except TickTickAuthError as exc:
+            error_msg = str(exc)
+            if "500" in error_msg:
+                error_msg = (
+                    "TickTick rejected the login (500). "
+                    "If you signed up with Google, set a password in "
+                    "TickTick Settings → Account first."
+                )
+            else:
+                error_msg = "Invalid email or password."
             return HTMLResponse(
-                render_login_page(session_id, error="Invalid email or password.")
+                render_login_page(session_id, error=error_msg, server_url=server_url)
             )
         finally:
             await test_client.close()
@@ -284,6 +301,54 @@ def _create_http_server(host: str, port: int, base_url: str | None = None) -> Fa
             session_id, username, password, timezone
         )
         return RedirectResponse(url=redirect_url, status_code=302)
+
+    @server.custom_route("/google-callback", methods=["GET"])
+    async def google_callback(request: Request) -> Response:
+        """Serve the page that extracts the Google OAuth hash fragment."""
+        return HTMLResponse(render_google_callback_page(server_url))
+
+    @server.custom_route("/google-login", methods=["POST"])
+    async def google_login(request: Request) -> Response:
+        """Exchange Google access token for TickTick session cookies."""
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"error": "Invalid JSON body."}, status_code=400)
+
+        google_token = body.get("token", "")
+        session_id = body.get("session", "")
+
+        if not google_token or not session_id:
+            return JSONResponse(
+                {"error": "Missing token or session."}, status_code=400
+            )
+
+        if not provider.get_pending(session_id):
+            return JSONResponse(
+                {"error": "Invalid or expired session. Please try again."},
+                status_code=400,
+            )
+
+        timezone = os.environ.get("TICKTICK_TIMEZONE", "Europe/Moscow")
+        test_client = TickTickFocusClient("", "", timezone)
+        try:
+            await test_client.login_with_google_token(google_token)
+        except TickTickAuthError as exc:
+            return JSONResponse(
+                {"error": f"TickTick Google login failed: {exc}"},
+                status_code=401,
+            )
+
+        # Store cookies globally for the MCP tools to use
+        cookies = test_client.get_cookies()
+        await test_client.close()
+
+        auth.set_cookies(cookies, timezone)
+
+        # Complete the OAuth authorization flow (no credentials to store)
+        redirect_url = provider.complete_authorization(session_id)
+
+        return JSONResponse({"redirect_url": redirect_url})
 
     # Register the same tools on the HTTP server instance
     for tool_fn in [
@@ -327,6 +392,32 @@ def main() -> None:
 
     if args.transport == "http":
         server = _create_http_server(args.host, args.port, args.base_url)
-        server.run(transport="streamable-http")
+
+        # Claude sends POST /authorize with params in query string, but
+        # the MCP SDK only reads form body for POST.  Work around this by
+        # converting POST→GET for /authorize so query_params are used.
+        import anyio
+        import uvicorn
+
+        async def _run_http() -> None:
+            app = server.streamable_http_app()
+
+            async def _fixed_app(scope, receive, send):  # type: ignore[no-untyped-def]
+                if (
+                    scope["type"] == "http"
+                    and scope["path"] == "/authorize"
+                    and scope["method"] == "POST"
+                    and scope.get("query_string")
+                ):
+                    scope = dict(scope, method="GET")
+                await app(scope, receive, send)
+
+            config = uvicorn.Config(
+                _fixed_app, host=args.host, port=args.port, log_level="info"
+            )
+            srv = uvicorn.Server(config)
+            await srv.serve()
+
+        anyio.run(_run_http)
     else:
         mcp.run(transport="stdio")
